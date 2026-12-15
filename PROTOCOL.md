@@ -3,7 +3,7 @@
 (Translated from the Russian original. The amendments below record what was found and changed after earlier runs; all
 versions of the test design are reported in the paper.)
 
-Note on file names: in the final code base `make_shifted.py` and `prepare_aitex_v3.py` are merged into `datasets.py` (`mvtec-shifted`, `aitex`), `measure_light.py` into `datasets.py light`; `prepare_aitex.py` and `filter_edges.py` are in `legacy/`.
+Note on file names: in the final code base `make_shifted.py` and `prepare_aitex_v3.py` are merged into `datasets.py` (`mvtec-shifted`, `aitex`), `measure_light.py` into `datasets.py light`; `prepare_aitex.py` and `filter_edges.py` (designs v1 and v2) are removed from the final code base and remain in the git history.
 
 **Hypothesis.** On periodic (woven, grid-like) textures with 1-5 reference images, invariant block matching with a
 local-brightness correction ("our method") detects defects at least as well as PatchCore, and on part of the data better.

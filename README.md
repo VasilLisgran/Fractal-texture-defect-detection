@@ -29,7 +29,6 @@ listed in one table (`run.py`), and the tables and intervals are computed from t
 | `synthetic.py` | Synthetic experiments of the paper (tables of the synthetic section, figure) |
 | `run.py` | Prepares the data and runs all experiments of the table, one process each |
 | `report.py` | All tables, intervals and the decision rule, from the saved scores: `results/REPORT.txt` |
-| `legacy/` | Designs v1 and v2 of the first submission (history table of the paper only) |
 | `PROTOCOL.md`, `PROTOCOL_review.md` | The protocol fixed before the runs, with amendments (the second file is amendment 3, committed before the revised runs) |
 
 The code has no comments; log messages are in Russian, the command-line options are in English.
