@@ -1,4 +1,5 @@
 -r requirements.txt
-anomalib==2.6.2
 torch
 torchvision
+anomalib==2.6.2
+transformers

@@ -1,8 +1,32 @@
-import argparse, glob, json, os, time
+import argparse
+import os
+import time
+from dataclasses import asdict, dataclass, replace
+
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from PIL import Image
-from common import auroc
+
+from common import auroc, list_category, read_mask, save_scores, score_records, tile_key, time_record
+
+
+@dataclass
+class Params:
+    block: int = 16
+    stride: int = 4
+    smin: float = 0.6
+    smax: float = 1.7
+    norm: bool = False
+    mean_w: float = 0.0
+    mean_win: int = 15
+
+
+VARIANTS = {
+    'plain': ('plain', Params()),
+    'center': ('affine', Params(smin=1.0, smax=1.0)),
+    'light': ('affine', Params(norm=True)),
+    'full': ('affine_iso', Params(norm=True, mean_w=0.1)),
+}
 
 
 def windows(g, B, step):
@@ -24,9 +48,18 @@ def local_median(a, win):
     return np.median(w.reshape(*a.shape, -1), axis=2)
 
 
-def score_map(g, bank, method, a):
+def paint(grid, shape, B, step):
+    m = np.full(shape, np.nan, np.float32)
+    o, half = B // 2 - step // 2, step // 2 * 2
+    for (i, j), v in np.ndenumerate(grid):
+        y, x = i * step + o, j * step + o
+        m[y:y + half, x:x + half] = v
+    return np.where(np.isnan(m), np.nanmin(m), m)
+
+
+def score_map(g, bank, method, p, step=None):
     C, V = bank
-    B, step = a.block, a.stride
+    B, step = p.block, step or p.stride
     win = windows(g, B, step)
     ny, nx = win.shape[:2]
     R = win.reshape(ny * nx, -1).astype(np.float32)
@@ -40,31 +73,22 @@ def score_map(g, bank, method, a):
         rc = r - r.mean(1, keepdims=True)
         cov = rc @ C.T
         sv = np.where(V[None, :] > 1e-6, cov / (V[None, :] + 1e-9), 0.0)
-        if a.smax > 0:
-            sv = np.clip(sv, a.smin, a.smax)
+        if p.smax > 0:
+            sv = np.clip(sv, p.smin, p.smax)
         res = ((rc ** 2).sum(1)[:, None] - 2 * sv * cov + sv ** 2 * V[None, :]) / n2
-        if a.norm:
+        if p.norm:
             res = res / np.maximum(sv, 1e-3) ** 2
         sc[s:s + 256] = res.min(1)
     grid = sc.reshape(ny, nx)
-    if method != 'plain' and a.mean_w > 0:
+    if method != 'plain' and p.mean_w > 0:
         mr = R.mean(1).reshape(ny, nx)
-        bg = local_median(mr, a.mean_win)
-        grid = grid + a.mean_w * ((mr - bg) / np.maximum(bg, 0.05)) ** 2
-    m = np.full(g.shape, np.nan, np.float32)
-    o, half = B // 2 - step // 2, step // 2 * 2
-    for (i, j), v in np.ndenumerate(grid):
-        y, x = i * step + o, j * step + o
-        m[y:y + half, x:x + half] = v
-    return np.where(np.isnan(m), np.nanmin(m), m)
+        bg = local_median(mr, p.mean_win)
+        grid = grid + p.mean_w * ((mr - bg) / np.maximum(bg, 0.05)) ** 2
+    return paint(grid, g.shape, B, step)
 
 
 def load_gray(path, size):
     return np.asarray(Image.open(path).convert('L').resize((size, size), Image.BILINEAR), np.float32) / 255.0
-
-
-def load_mask(path, size):
-    return np.asarray(Image.open(path).convert('L').resize((size, size), Image.NEAREST)) > 127
 
 
 def apply_shift(g, m, shift):
@@ -78,84 +102,86 @@ def apply_shift(g, m, shift):
     return np.ascontiguousarray(g, np.float32), m
 
 
-def run_category(root, cat, a, log):
-    train = sorted(glob.glob(os.path.join(root, cat, 'train', 'good', '*.*')))
-    tests = [(d, p) for d in sorted(os.listdir(os.path.join(root, cat, 'test')))
-             for p in sorted(glob.glob(os.path.join(root, cat, 'test', d, '*.*')))]
-    print(f'\n=== {cat}: эталонов в train/good: {len(train)}, тестовых изображений: {len(tests)}, сдвиг условий: {a.shift} ===')
+def save_viz(folder, name, g, sm, m):
+    os.makedirs(folder, exist_ok=True)
+    v = (255 * (sm - sm.min()) / (np.ptp(sm) + 1e-9)).astype(np.uint8)
+    Image.fromarray(np.concatenate([(255 * g).astype(np.uint8), v, (255 * m).astype(np.uint8)], 1)).save(os.path.join(folder, name))
+
+
+def run_category(root, cat, a, p, methods, log):
+    refs_files, tests = list_category(root, cat)
+    print(f'\n=== {cat}: эталонов в train/good: {len(refs_files)}, тестовых изображений: {len(tests)}, сдвиг условий: {a.shift} ===')
     imgs = []
-    for d, p in tests:
-        g = load_gray(p, a.size)
-        mp = os.path.join(root, cat, 'ground_truth', d, os.path.splitext(os.path.basename(p))[0] + '_mask.png')
-        m = np.zeros(g.shape, bool) if d == 'good' else load_mask(mp, a.size)
-        g, m = apply_shift(g, m, a.shift)
-        imgs.append((d, g, m, f'{d}/{os.path.basename(p)}'))
-    types = [d for d, _, _, _ in imgs]
-    labels = [d != 'good' for d in types]
-    keys = [key for _, _, _, key in imgs]
+    for d, path in tests:
+        key = tile_key(d, path)
+        g, m = apply_shift(load_gray(path, a.size), read_mask(root, cat, key, a.size), a.shift)
+        imgs.append((g, m, key))
+    keys = [key for _, _, key in imgs]
+    types = np.array([key.split('/')[0] for key in keys])
+    labels = types != 'good'
+    gt = np.concatenate([m[::2, ::2].ravel() for _, m, _ in imgs])
     results = {}
     for k in a.shots:
-        refs = [load_gray(p, a.size) for p in train[:k]]
-        for meth in a.methods:
+        refs = [load_gray(f, a.size) for f in refs_files[:k]]
+        for meth in methods:
             t0 = time.time()
-            bank = build_bank(refs, a.block, a.stride, meth)
-            scores, top, pix_s, pix_l = [], [], [], []
-            for idx, (d, g, m, _) in enumerate(imgs):
-                sm = score_map(g, bank, meth, a)
-                scores.append(sm.max())
-                flat = np.sort(sm.ravel())
-                top.append(flat[-max(1, len(flat) // 100):].mean())
-                pix_s.append(sm[::2, ::2].ravel())
-                pix_l.append(m[::2, ::2].ravel())
-                if a.viz and d != 'good' and idx % 20 == 0:
-                    os.makedirs(a.viz, exist_ok=True)
-                    v = (255 * (sm - sm.min()) / (np.ptp(sm) + 1e-9)).astype(np.uint8)
-                    row = np.concatenate([(255 * g).astype(np.uint8), v, (255 * m).astype(np.uint8)], 1)
-                    Image.fromarray(row).save(os.path.join(a.viz, f'{cat}_{meth}_{k}shot_{idx:03d}.png'))
+            bank = build_bank(refs, p.block, p.stride, meth)
+            maps = [score_map(g, bank, meth, p) for g, _, _ in imgs]
+            scores = [sm.max() for sm in maps]
+            top = [np.sort(sm.ravel())[-max(1, sm.size // 100):].mean() for sm in maps]
             ia, it = auroc(scores, labels), auroc(top, labels)
-            pa = auroc(np.concatenate(pix_s), np.concatenate(pix_l))
-            results[(k, meth)] = (ia, pa, it)
+            pa = auroc(np.concatenate([sm[::2, ::2].ravel() for sm in maps]), gt)
             dt = time.time() - t0
-            log += [{'category': cat, 'method': meth, 'shots': int(k), 'key': key, 'label': int(lab), 'type': ty, 'score': float(sc)}
-                    for key, sc, lab, ty in zip(keys, scores, labels, types)]
-            log.append({'category': cat, 'method': meth, 'shots': int(k), 'key': '__time__', 'seconds_total': float(dt),
-                        'n_images': len(keys), 'pixel_AUROC': float(pa), 'image_AUROC': float(ia)})
+            results[(k, meth)] = (ia, pa, it)
+            if a.save_maps:
+                os.makedirs(a.save_maps, exist_ok=True)
+                np.savez_compressed(os.path.join(a.save_maps, f'ours_{meth}_{cat}_{k}shot.npz'), keys=np.array(keys), maps=np.stack(maps))
+            if a.viz:
+                for idx, ((g, m, key), sm) in enumerate(zip(imgs, maps)):
+                    if labels[idx] and idx % 20 == 0:
+                        save_viz(a.viz, f'{cat}_{meth}_{k}shot_{idx:03d}.png', g, sm, m)
+            log += score_records(cat, meth, int(k), keys, scores)
+            log.append(time_record(cat, meth, int(k), seconds_total=float(dt), n_images=len(keys), pixel_AUROC=float(pa), image_AUROC=float(ia)))
             print(f'  эталонов {k}  {meth:11s} AUROC(изобр., max) {ia:.3f}  (изобр., топ-1%) {it:.3f}   AUROC(пиксель) {pa:.3f}   ({dt:.0f} с)', flush=True)
-            sc_arr, ty_arr = np.array(scores), np.array(types)
-            per = []
-            for d in sorted(set(types) - {'good'}):
-                sel = (ty_arr == 'good') | (ty_arr == d)
-                per.append(f'{d} {auroc(sc_arr[sel], ty_arr[sel] != "good"):.2f}')
+            sc = np.array(scores)
+            per = [f'{d} {auroc(sc[(types == "good") | (types == d)], labels[(types == "good") | (types == d)]):.2f}' for d in sorted(set(types) - {'good'})]
             print('      по типам дефектов (AUROC изобр.): ' + ', '.join(per), flush=True)
     return results
 
 
-if __name__ == '__main__':
+def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--root', required=True)
     ap.add_argument('--cat', nargs='+', default=['carpet', 'grid', 'leather', 'tile', 'wood'])
-    ap.add_argument('--shots', nargs='+', type=int, default=[1, 5])
+    ap.add_argument('--shots', nargs='+', type=int, default=[1])
     ap.add_argument('--size', type=int, default=256)
-    ap.add_argument('--block', type=int, default=16)
-    ap.add_argument('--stride', type=int, default=4)
-    ap.add_argument('--smin', type=float, default=0.6)
-    ap.add_argument('--smax', type=float, default=1.7)
-    ap.add_argument('--norm', action='store_true')
+    ap.add_argument('--variant', choices=list(VARIANTS), default='full')
+    ap.add_argument('--methods', nargs='+', default=None)
+    ap.add_argument('--block', type=int)
+    ap.add_argument('--stride', type=int)
+    ap.add_argument('--smin', type=float)
+    ap.add_argument('--smax', type=float)
+    ap.add_argument('--norm', action='store_true', default=None)
+    ap.add_argument('--mean-w', type=float)
+    ap.add_argument('--mean-win', type=int)
     ap.add_argument('--shift', default='none')
-    ap.add_argument('--methods', nargs='+', default=['plain', 'affine', 'affine_iso'])
-    ap.add_argument('--mean-w', type=float, default=0.0)
-    ap.add_argument('--mean-win', type=int, default=15)
     ap.add_argument('--viz', default='')
     ap.add_argument('--save-scores', default='')
+    ap.add_argument('--save-maps', default='')
     a = ap.parse_args()
-    log = []
-    allres = {c: run_category(a.root, c, a, log) for c in a.cat}
+    method, p = VARIANTS[a.variant]
+    given = dict(block=a.block, stride=a.stride, smin=a.smin, smax=a.smax, norm=a.norm, mean_w=a.mean_w, mean_win=a.mean_win)
+    p = replace(p, **{k: v for k, v in given.items() if v is not None})
+    methods, log = a.methods or [method], []
+    allres = {c: run_category(a.root, c, a, p, methods, log) for c in a.cat}
     if a.save_scores:
-        with open(a.save_scores, 'w') as f:
-            json.dump({'source': 'ours', 'meta': vars(a), 'records': log}, f, ensure_ascii=False)
-        print('оценки снимков сохранены в', a.save_scores)
+        save_scores(a.save_scores, 'ours', {'variant': a.variant, **asdict(p), 'shift': a.shift, 'size': a.size}, log)
     print('\n=== Сводка: среднее по категориям ===')
     for k in a.shots:
-        for m in a.methods:
+        for m in methods:
             ia, pa, it = np.nanmean([allres[c][(k, m)] for c in a.cat], axis=0)
             print(f'  эталонов {k}  {m:11s} AUROC(изобр., max) {ia:.3f}  (изобр., топ-1%) {it:.3f}  AUROC(пикс.) {pa:.3f}')
+
+
+if __name__ == '__main__':
+    main()

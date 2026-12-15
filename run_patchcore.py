@@ -1,4 +1,11 @@
-import argparse, inspect, json, os, time
+import argparse
+import inspect
+import os
+import time
+
+import numpy as np
+
+from common import list_category, save_scores, score_records, time_record
 
 
 def make_datamodule(root, cat):
@@ -28,18 +35,23 @@ def to_list(x):
     return list(x) if isinstance(x, (list, tuple)) else [x]
 
 
-def extract_scores(preds):
-    out = []
+def extract_predictions(preds, need_maps):
+    out = {}
     for b in preds or []:
         paths = field(b, ['image_path', 'image_paths'])
         scores = field(b, ['pred_score', 'pred_scores', 'anomaly_score'])
-        if paths is None or scores is None:
-            raise RuntimeError('не нашёл image_path/pred_score; поля батча: ' +
+        amap = field(b, ['anomaly_map', 'anomaly_maps'])
+        if paths is None or scores is None or (need_maps and amap is None):
+            raise RuntimeError('не нашёл image_path/pred_score/anomaly_map; поля батча: ' +
                                str(list(b.keys()) if isinstance(b, dict) else [n for n in dir(b) if not n.startswith('_')]))
-        for p, sc in zip(to_list(paths), to_list(scores)):
+        paths = to_list(paths)
+        if amap is not None:
+            amap = amap.detach().cpu().numpy() if hasattr(amap, 'detach') else np.asarray(amap)
+            amap = np.asarray(amap, np.float32).reshape(len(paths), amap.shape[-2], amap.shape[-1])
+        for i, (p, sc) in enumerate(zip(paths, to_list(scores))):
             sc = sc[0] if isinstance(sc, (list, tuple)) else sc
             d = os.path.basename(os.path.dirname(str(p)))
-            out.append({'key': f'{d}/{os.path.basename(str(p))}', 'type': d, 'label': int(d != 'good'), 'score': float(sc)})
+            out[f'{d}/{os.path.basename(str(p))}'] = (float(sc), None if amap is None else amap[i])
     return out
 
 
@@ -47,15 +59,16 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--root', required=True)
     ap.add_argument('--cat', nargs='+', default=['carpet', 'grid', 'leather', 'tile', 'wood'])
+    ap.add_argument('--shots', type=int, default=None)
     ap.add_argument('--accelerator', default='cpu')
-    ap.add_argument('--out', default='patchcore_results.json')
     ap.add_argument('--coreset', type=float, default=1.0)
     ap.add_argument('--backbone', default=None)
     ap.add_argument('--layers', nargs='+', default=None)
     ap.add_argument('--neighbors', type=int, default=None)
-    ap.add_argument('--save-scores', default='')
     ap.add_argument('--tag', default='patchcore')
     ap.add_argument('--model', default='patchcore', choices=['patchcore', 'padim'])
+    ap.add_argument('--save-scores', default='')
+    ap.add_argument('--save-maps', default='')
     a = ap.parse_args()
 
     from anomalib.engine import Engine
@@ -65,18 +78,13 @@ def main():
         from anomalib.models import Patchcore as Model
 
     root = os.path.expanduser(a.root)
-    want = {'coreset_sampling_ratio': a.coreset}
-    if a.backbone:
-        want['backbone'] = a.backbone
-    if a.layers:
-        want['layers'] = a.layers
-    if a.neighbors:
-        want['num_neighbors'] = a.neighbors
+    want = {'coreset_sampling_ratio': a.coreset, 'backbone': a.backbone, 'layers': a.layers, 'num_neighbors': a.neighbors}
+    want = {k: v for k, v in want.items() if v is not None}
     supported = set(inspect.signature(Model.__init__).parameters)
     kwargs = {k: v for k, v in want.items() if k in supported}
     skipped = sorted(set(want) - set(kwargs))
 
-    allres, score_log = {}, []
+    log, aucs = [], []
     for cat in a.cat:
         t0 = time.time()
         dm = make_datamodule(root, cat)
@@ -91,34 +99,24 @@ def main():
             print('    препроцессинг:', transform, flush=True)
         r = res[0] if isinstance(res, list) and res else res
         img, pix = r.get('image_AUROC'), r.get('pixel_AUROC')
-        allres[cat] = {'image_AUROC': float(img) if img is not None else None,
-                       'pixel_AUROC': float(pix) if pix is not None else None,
-                       'all_metrics': {k: float(v) for k, v in r.items()}}
-        print(f'=== {cat}: PatchCore  AUROC(изобр.) {img}   AUROC(пиксель) {pix}   ({time.time() - t0:.0f} с)', flush=True)
-        if a.save_scores:
-            try:
-                t1 = time.time()
-                recs = extract_scores(engine.predict(model=model, datamodule=dm))
-                score_log += [{**x, 'category': cat, 'method': a.tag, 'shots': None} for x in recs]
-                print(f'    сохранено оценок снимков: {len(recs)} (предсказание {time.time() - t1:.0f} с)', flush=True)
-            except Exception as e:
-                print('    НЕ УДАЛОСЬ получить оценки снимков:', repr(e)[:400], flush=True)
-        score_log.append({'category': cat, 'method': a.tag, 'key': '__time__', 'seconds_total': time.time() - t0,
-                          'seconds_fit_test': t_fit_test, 'image_AUROC': allres[cat]['image_AUROC'],
-                          'pixel_AUROC': allres[cat]['pixel_AUROC']})
-    vals = [v for v in allres.values() if v['image_AUROC'] is not None]
-    if vals:
-        mi = sum(v['image_AUROC'] for v in vals) / len(vals)
-        mp = [v['pixel_AUROC'] for v in vals if v['pixel_AUROC'] is not None]
-        print(f'\n=== Среднее: PatchCore  AUROC(изобр.) {mi:.3f}   AUROC(пиксель) {sum(mp) / len(mp):.3f}' if mp
-              else f'\n=== Среднее: AUROC(изобр.) {mi:.3f}')
+        print(f'=== {cat}: {a.tag}  AUROC(изобр.) {img}   AUROC(пиксель) {pix}   ({t_fit_test:.0f} с)', flush=True)
+        t1 = time.time()
+        preds = extract_predictions(engine.predict(model=model, datamodule=dm), bool(a.save_maps))
+        keys = sorted(preds)
+        if a.save_maps:
+            os.makedirs(a.save_maps, exist_ok=True)
+            np.savez_compressed(os.path.join(a.save_maps, f'{a.tag}_{cat}_{a.shots}shot.npz'), keys=np.array(keys),
+                                maps=np.stack([preds[k][1] for k in keys]))
+        n_test = len(list_category(root, cat)[1])
+        log += score_records(cat, a.tag, a.shots, keys, [preds[k][0] for k in keys])
+        log.append(time_record(cat, a.tag, a.shots, seconds_total=t_fit_test, n_images=n_test,
+                               image_AUROC=None if img is None else float(img), pixel_AUROC=None if pix is None else float(pix)))
+        aucs += [float(img)] if img is not None else []
+        print(f'    оценок снимков: {len(preds)} из {n_test} (предсказание {time.time() - t1:.0f} с)', flush=True)
+    if aucs:
+        print(f'\n=== Среднее: {a.tag}  AUROC(изобр.) {sum(aucs) / len(aucs):.3f}')
     if a.save_scores:
-        with open(a.save_scores, 'w') as f:
-            json.dump({'source': 'patchcore', 'meta': vars(a), 'records': score_log}, f, ensure_ascii=False)
-        print('оценки снимков сохранены в', a.save_scores)
-    with open(a.out, 'w') as f:
-        json.dump(allres, f, indent=2, ensure_ascii=False)
-    print('сохранено в', a.out)
+        save_scores(a.save_scores, 'patchcore', vars(a), log)
 
 
 if __name__ == '__main__':

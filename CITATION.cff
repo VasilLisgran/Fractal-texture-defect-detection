@@ -11,12 +11,12 @@ authors:
     given-names: "V. A."
     affiliation: "St. Petersburg State University of Economics"
     email: "vasilykalinkin@gmail.com"
-# Replace USERNAME with the GitHub account, and add the Zenodo DOI after the first release:
 repository-code: "https://github.com/VasilLisgran/Fractal-texture-defect-detection"
+# After the first release add the Zenodo DOI and the release date:
 # doi: "10.5281/zenodo.XXXXXXX"
+# date-released: "YYYY-MM-DD"
 license: MIT
-version: "1.0.0"
-date-released: "2026-10-06"
+version: "2.0.0"
 keywords:
   - texture defect detection
   - anomaly detection

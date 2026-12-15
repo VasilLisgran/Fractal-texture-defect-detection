@@ -11,62 +11,37 @@ This repository contains the code, the protocol and the per-tile scores behind t
 > V. A. Kalinkin, *From fractal image coding to training-free texture defect detection: invariant block matching with a few
 > reference images*. Manuscript for Electronic Letters on Computer Vision and Image Analysis (ELCVIA), 2026.
 
-## Main results
-
-Image-level AUROC on six woven fabrics of AITEX (fabric 05 excluded by a rule fixed in advance), design v3, mean over fabrics.
-Intervals are 95% cluster-bootstrap intervals over fabric strips.
-
-| Method                              | 1 reference | 4 references |
-|-------------------------------------|:-----------:|:------------:|
-| Plain pixel matching                | 0.819       | 0.819        |
-| Light variant (bounded fit)         | 0.917       | 0.917        |
-| **Ours (full)**                     | **0.915**   | **0.910**    |
-| PatchCore A (all features)          | 0.895       | 0.891        |
-| PatchCore B (10% coreset)           | 0.889       | 0.899        |
-| PaDiM                               | n/a         | 0.866        |
-
-* Ours minus the better PatchCore configuration: +0.020 [-0.016, +0.056] (1 reference), +0.011 [-0.034, +0.049] (4 references).
-  No difference is detected, and differences of up to about 0.05 are not excluded.
-* Ours minus plain matching: +0.096 [+0.057, +0.138] and +0.091 [+0.056, +0.131]. Almost all of this comes from centring the
-  blocks (zero-mean matching alone: 0.913); the contrast fit with bounds, the isometries and the local-brightness term add no
-  detectable gain on these fabrics.
-* In a control design (defect-free tiles taken from the defective strips) all methods lose 0.08 to 0.17 AUROC and PatchCore is
-  ahead by 0.029, with an interval that includes zero.
-* PatchCore is better in pixel-level localisation, on irregular MVTec AD textures and on three of the six fabrics.
-* Run time on a laptop CPU (indicative): about 0.05 s per tile for the light variant, 0.53 s for the full method, 0.19 s for
-  PatchCore including training.
-* Not compared: detectors built on foundation features (for example AnomalyDINO-S). The comparison is with CNN-feature memory
-  banks of one library, not with the current state of the art.
-
-The protocol, its two amendments and the outcome of the decision rule are in [PROTOCOL.md](PROTOCOL.md).
+**One code base for everything.** All numbers of the paper (our method, PatchCore, PaDiM, AnomalyDINO-S, the control design,
+the ablation, the common pixel-level evaluation, the synthetic experiments) are produced by the ten scripts below (about 1800 lines, no comments in the code). The experiments are
+listed in one table (`run.py`), and the tables and intervals are computed from the saved scores by `report.py`.
 
 ## Contents
 
 | File | Purpose |
 |------|---------|
-| `eval_mvtec.py` | The detector (`plain`, `affine`, `affine_iso`) and its evaluation on a dataset in MVTec AD folder layout |
-| `prepare_aitex_v3.py` | AITEX to MVTec layout, design v3: main design and control design (`--variant ctrl`), writes `manifest.json` |
-| `prepare_aitex.py` | Earlier designs v1 and v2 (kept for the history table of the paper) |
-| `measure_light.py` | Illumination measurements on AITEX (between strips, along the strip) |
-| `filter_edges.py` | Removes background tiles from saved scores (design v2) |
-| `make_shifted.py` | Copies of MVTec AD textures under illumination shifts and rotation, so that all methods see the same files |
-| `run_patchcore.py` | PatchCore and PaDiM through anomalib; saves per-tile scores |
-| `bootstrap_ci.py` | Paired bootstrap for AUROC and FPR95; `--by-strip` resamples whole strips (cluster bootstrap) |
-| `summarize_v3.py` | Tables from the saved scores, decision rule |
-| `run_all_v3.sh` | The batch of runs behind the paper: data preparation, main design with 1 and 4 references, control design, ablation variants (sections 1-4; see the note below) |
-| `make_report_v3.sh`, `optional_intervals.sh` | Reports and intervals recomputed from saved scores in seconds |
-| `v3res/` | Per-tile scores of every run, `REPORT_core.txt`, `intervals.txt` |
-| `PROTOCOL.md` | Protocol fixed before the final run, amendments, deviation log |
+| `common.py` | AUROC and FPR95, reading the MVTec AD folder layout, the format of the score files |
+| `eval_mvtec.py` | **The detector** (`plain`, `affine`, `affine_iso`; variants `plain`, `center`, `light`, `full`) and its evaluation on a dataset in MVTec AD layout |
+| `datasets.py` | Data preparation: AITEX (main design and control design, several choices of the reference), MVTec AD under condition shifts, DAGM 2007, illumination measurements |
+| `anomalydino.py` | AnomalyDINO-S (DINOv2 ViT-S/14), with and without the eight symmetries in the bank |
+| `run_patchcore.py` | PatchCore and PaDiM through anomalib |
+| `bootstrap_ci.py` | Paired bootstrap for AUROC and FPR95; resamples whole strips (cluster bootstrap) |
+| `pixel_eval.py` | One function for the pixel-level AUROC of all methods, from saved anomaly maps |
+| `synthetic.py` | Synthetic experiments of the paper (tables of the synthetic section, figure) |
+| `run.py` | Prepares the data and runs all experiments of the table, one process each |
+| `report.py` | All tables, intervals and the decision rule, from the saved scores: `results/REPORT.txt` |
+| `legacy/` | Designs v1 and v2 of the first submission (history table of the paper only) |
+| `PROTOCOL.md`, `PROTOCOL_review.md` | The protocol fixed before the runs, with amendments (the second file is amendment 3, committed before the revised runs) |
 
-Comments and some log messages in the scripts are in Russian; the command-line options are in English.
+The code has no comments; log messages are in Russian, the command-line options are in English.
 
 ## Installation
 
 Python 3.10 or newer.
 
 ```bash
-pip install -r requirements.txt             # our method and the statistics (numpy, Pillow)
-pip install -r requirements-baselines.txt   # additionally PatchCore and PaDiM (anomalib 2.6.2, PyTorch)
+pip install -r requirements.txt                 # our method, statistics, report
+# baselines: install PyTorch for your device first (CUDA build for an NVIDIA GPU), then
+pip install -r requirements-baselines.txt       # PatchCore, PaDiM (anomalib), AnomalyDINO-S
 ```
 
 ## Data
@@ -79,39 +54,47 @@ The datasets are not redistributed here.
   scripts and scores but no tiles or other adapted images. Cite the original paper.
 * **MVTec AD** (Bergmann et al., CVPR 2019): <https://www.mvtec.com/company/research/datasets/mvtec-ad>, licence CC BY-NC-SA 4.0
   (non-commercial use).
+* **DAGM 2007** (optional): Heidelberg HCI; copies exist on Kaggle. `datasets.py dagm` was written for the usual folder layout
+  (`ClassN/Train`, `ClassN/Test`, `Label/<name>_label.PNG`); if it does not find it, it prints what it sees.
 
 ## Reproducing the paper
 
-### A. Recompute the statistics from the saved scores (seconds, no models)
-
-`v3res/` holds the score of every test tile for every method and setting, so all intervals and tables can be recomputed
-without the data and without rerunning any model.
-
 ```bash
-python3 summarize_v3.py --res v3res                   # tables, operating points, decision rule
-bash make_report_v3.sh                                # intervals against PatchCore and PaDiM -> v3res/REPORT_core.txt
-bash optional_intervals.sh > intervals.txt            # intervals against plain matching and for the ablation
+# 1. quick check (one fabric, one reference; minutes)
+python run.py --aitex ~/aitex/archive --quick
 
-# one comparison by hand: ours (full) against PatchCore A, one reference, cluster bootstrap over strips
-python3 bootstrap_ci.py --by-strip --exclude fabric_05 \
-    --a v3res/ours_s0_1.json --a-method affine_iso --a-shots 1 \
-    --b v3res/pcA_s0_1.json  --b-method patchcore_A
-# add --metric fpr95 for the false-alarm rate at 95% detection
+# 2. the experiments of the paper (groups main ctrl abl mvtec synth): prepares the data and runs everything (hours);
+#    finished experiments are skipped on a rerun, so an interrupted run can simply be started again
+python run.py --aitex ~/aitex/archive --mvtec ~/mvtec_anomaly_detection
+
+# 2b. optional descriptive experiments (not in the decision rule)
+python run.py --aitex ~/aitex/archive --groups sens gain seeds
+
+# 3. tables, intervals, decision rule, pixel-level evaluation -> results/REPORT.txt
+python report.py --res results
 ```
 
-### B. Rerun everything (laptop CPU)
+Useful options of `run.py`: `--dry-run` (show the plan), `--groups ...` (run a part; the default is `main ctrl abl mvtec synth`),
+`--only "pcA_*"` (name patterns), `--fabrics`, `--textures`, `--device`, `--accelerator`, `--force`.
 
-Set `ARCH` (the AITEX `archive` folder) and `DATA` (where the prepared tiles go) at the top of the scripts, then run them
-from the repository root.
+| Group | Experiments (default groups first; the last four are optional and descriptive) |
+|-------|-------------|
+| `main` | all methods on the main design of AITEX, 1 and 4 references, with anomaly maps |
+| `ctrl` | the control design (defect-free tiles taken from the defective strips) |
+| `abl` | ablation of the components of the score |
+| `mvtec` | five MVTec AD textures under no shift, an illumination shift and a rotation |
+| `synth` | the synthetic experiments (`synthetic.py`) |
+| `sens` | sensitivity to block size, stride, contrast bounds and the weight of the brightness term |
+| `gain` | invariance to a global gain of the test images |
+| `seeds` | five other random choices of the reference |
+| `dagm` | DAGM 2007 (exploratory) |
 
-```bash
-bash run_all_v3.sh       # several hours on a laptop CPU; writes the score files to v3res/ and the report v3res/REPORT.txt
-```
+Every experiment writes the score of every test tile to `results/<name>.json` (these small files are committed; the anomaly maps in
+`results/maps/` and the logs are not). The score files have the same format as in the first submission (`v3res/`). `results/environment.txt` records the versions and the
+devices of the run.
 
-The score files in `v3res/` were produced by sections 1 to 4 of `run_all_v3.sh`. The run was stopped after the ablation section: the step `abl_iso` (isometries without the brightness term) did not complete, and sections 5 to 7 (sensitivity to parameters, gain invariance, choice of the reference) were not run, so their outputs are not in `v3res/` and are not used in the paper. `make_report_v3.sh` then built `v3res/REPORT_core.txt` from the saved scores, and `optional_intervals.sh` built `intervals.txt`.
-
-`caffeinate -i bash ...` keeps a Mac awake. PatchCore results depend on the anomalib and PyTorch versions and on the random
-coreset, so small differences from the numbers above are expected; `v3res/` holds the scores behind the paper.
+PatchCore and AnomalyDINO-S results depend on the library versions, the device and the coreset sampling, so small differences
+from the numbers of the paper are expected; the saved score files are the numbers behind the paper.
 
 ## Using the detector on your own images
 
@@ -126,22 +109,19 @@ Arrange the images in the MVTec AD layout
 and run the full method with the parameters of the paper:
 
 ```bash
-python3 eval_mvtec.py --root <root> --cat <category> --shots 1 \
-    --methods affine_iso --norm --mean-w 0.1 --block 16 --stride 4 --smin 0.6 --smax 1.7 \
-    --save-scores scores.json
+python eval_mvtec.py --root <root> --cat <category> --shots 1 --variant full --save-scores scores.json
 ```
 
-| Variant | Options |
+| Variant (`--variant`) | Meaning |
 |---------|---------|
-| Plain pixel matching | `--methods plain` |
-| Centring only (contrast fixed to 1) | `--methods affine --smin 1 --smax 1 --mean-w 0` |
-| Light (bounded fit, no isometries, no brightness term) | `--methods affine --norm --mean-w 0` |
-| Full | `--methods affine_iso --norm --mean-w 0.1` |
+| `plain` | Plain pixel matching, no fit |
+| `center` | Centring only (contrast fixed to 1) |
+| `light` | Bounded fit of contrast and brightness, no isometries, no brightness term |
+| `full` | Light + the eight isometries + the local-brightness term (weight 0.1) |
 
-`--smin` and `--smax` are the contrast bounds (`--smax 0` removes the upper bound), `--norm` divides the residual by the squared
-contrast, `--mean-w` is the weight of the local-brightness term, `--block` and `--stride` are the block size and the stride of
-the reference bank. Images are resized to 256 x 256 grey scale (`--size`). The image score is the maximum of the defect map;
-the per-tile scores are written to the file given by `--save-scores`.
+Any parameter can be set separately and overrides the variant: `--block`, `--stride`, `--smin`, `--smax` (`0` removes the upper
+bound), `--norm` (divide the residual by the squared contrast), `--mean-w` (weight of the local-brightness term), `--mean-win`.
+Images are resized to 256 x 256 grey scale (`--size`). The image score is the maximum of the defect map.
 
 ## Limitations
 
@@ -149,14 +129,14 @@ the per-tile scores are written to the file given by `--save-scores`.
   were made on MVTec AD, so the MVTec AD results are not confirmatory.
 * The one-reference and four-reference settings are not evaluated on identical test sets (a strip used as a reference leaves the
   test set); methods are compared within a setting, on identical tiles.
-* The intervals describe one choice of the reference per fabric. The intervals for plain matching and for the ablation were
-  computed after the main results were known and are not part of the decision rule (see the deviation log in the paper).
-* Timings are indicative: one laptop that was not dedicated to the runs.
+* The intervals describe one choice of the reference per fabric (the optional `seeds` group measures the spread over the choice).
+* Timings are indicative and depend on the machine; `results/environment.txt` records it.
+* `anomalydino.py`, `run_patchcore.py` and the DAGM preparation depend on external libraries, weights and files; if one of them fails, the log in `results/logs/` has the full error text.
 
 ## Citation
 
 If you use the code or the scores, please cite the paper (see `CITATION.cff`). Please also cite the datasets and, for the
-baselines, PatchCore (Roth et al., CVPR 2022) and anomalib (Akcay et al., ICIP 2022).
+baselines, PatchCore (Roth et al., CVPR 2022), AnomalyDINO (Damm et al., WACV 2025) and anomalib (Akcay et al., ICIP 2022).
 
 ## Licence
 
