@@ -1,19 +1,6 @@
-# -*- coding: utf-8 -*-
-"""
-Измеряет освещённость AITEX, чтобы проверить два утверждения статьи фактами:
-  1) яркость различается между полосами одной ткани (разброс средних яркостей полос);
-  2) яркость зависит от позиции вдоль полосы (виньетирование) - это смещение, о котором писал рецензент.
-Края с фоном исключаются по тому же правилу, что в prepare_aitex_v3.py.
-Для дефектных полос пиксели под маской не учитываются.
-
-Пример:  python3 measure_light.py --root ~/aitex/archive
-"""
-import argparse, glob, os, re
-from collections import defaultdict
+import argparse, os
 import numpy as np
-from PIL import Image
-
-NAME = re.compile(r'^(\d{4})_(\d{3})_(\d{2})\.png$')
+from common import aitex_strips, background_fraction, load_mask, read
 
 
 def main():
@@ -23,35 +10,23 @@ def main():
     ap.add_argument('--bg-frac', type=float, default=0.01)
     a = ap.parse_args()
     root, T = os.path.expanduser(a.root), a.tile
-    normal, defect = defaultdict(list), defaultdict(list)
-    for p in sorted(glob.glob(os.path.join(root, 'NODefect_images', '*', '*.png'))):
-        m = NAME.match(os.path.basename(p))
-        if m and not os.path.basename(p).startswith('._'):
-            normal[m.group(3)].append(p)
-    for p in sorted(glob.glob(os.path.join(root, 'Defect_images', '*.png'))):
-        m = NAME.match(os.path.basename(p))
-        if m and not os.path.basename(p).startswith('._'):
-            defect[m.group(3)].append(p)
-
+    normal, defect = aitex_strips(root)
     print('ткань | полос норм./деф. | яркость полос: среднее, CV между полосами (норма), CV (дефектные) | '
           'профиль по позициям: размах средних яркостей (макс-мин)/среднее')
     for fab in sorted(normal):
-        G = [np.asarray(Image.open(p).convert('L'), np.float64) for p in normal[fab]]
-        n_pos = min(g.shape[1] for g in G) // T          # полосы бывают разной длины: берём общую часть
-        fr = np.mean([[((g[:T, i*T:(i+1)*T] >= 250) | (g[:T, i*T:(i+1)*T] <= 5)).mean() for i in range(n_pos)] for g in G], 0)
-        allowed = [i for i in range(n_pos) if fr[i] <= a.bg_frac]
-        cols = np.concatenate([np.arange(i*T, (i+1)*T) for i in allowed])
+        G = [read(p, 'L').astype(np.float64) for p in normal[fab]]
+        fr = background_fraction(G, T)
+        allowed = [i for i in range(len(fr)) if fr[i] <= a.bg_frac]
+        cols = np.concatenate([np.arange(i * T, (i + 1) * T) for i in allowed])
         strip_means = np.array([g[:T, cols].mean() for g in G])
-        pos_means = np.array([[g[:T, i*T:(i+1)*T].mean() for i in allowed] for g in G]).mean(0)
+        pos_means = np.array([[g[:T, i * T:(i + 1) * T].mean() for i in allowed] for g in G]).mean(0)
         dmeans = []
         for p in defect.get(fab, []):
-            full = np.asarray(Image.open(p).convert('L'), np.float64)
-            cd = cols[cols < full.shape[1]]                 # дефектная полоса может быть короче
+            full = read(p, 'L').astype(np.float64)
+            cd = cols[cols < full.shape[1]]
             g = full[:T, cd]
-            stem = os.path.basename(p)[:-4]
-            ms = [np.asarray(Image.open(f).convert('L')) > 127 for f in glob.glob(os.path.join(root, 'Mask_images', stem + '_mask*.png'))
-                  if not os.path.basename(f).startswith('._')]
-            mk = np.logical_or.reduce(ms)[:T, cd] if ms else np.zeros_like(g, bool)
+            m = load_mask(root, p)
+            mk = np.zeros_like(g, bool) if m is None else m[:T, cd]
             if (~mk).sum():
                 dmeans.append(g[~mk].mean())
         dmeans = np.array(dmeans)
