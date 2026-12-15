@@ -1,6 +1,0 @@
-__pycache__/
-*.pyc
-.DS_Store
-results/logs/
-results/maps/
-v3res/logs/
