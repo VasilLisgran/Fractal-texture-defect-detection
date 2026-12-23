@@ -1,0 +1,13 @@
+2026-12-15 19:00
+macOS-15.6.1-arm64-arm-64bit-Mach-O
+Python 3.13.7
+CPU: arm
+numpy 2.3.5
+scipy 1.17.0
+pillow 12.1.0
+torch 2.14.1
+torchvision 0.29.1
+anomalib 2.6.2
+transformers 5.5.4
+CUDA доступна: False
+AnomalyDINO: --device auto;  PatchCore/PaDiM: --accelerator cpu;  наш метод: процессор
